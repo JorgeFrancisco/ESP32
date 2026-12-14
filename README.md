@@ -1,6 +1,6 @@
 # ESP32
 
-ESP-IDF relay projects for the ESP32-H2 and ESP32-C6. Each folder is an
+ESP-IDF projects for the ESP32-H2 and ESP32-C6. Each folder is an
 independent ESP-IDF project with its own README, build instructions and
 configuration.
 
@@ -10,6 +10,7 @@ configuration.
 | [H2-Thread](H2-Thread) | ESP32-H2 | Matter over Thread | On/Off Plug-in Unit driving a relay, with a BOOT factory reset, an RGB status LED, per-board factory data and a read-only REST API. |
 | [C6-Thread](C6-Thread) | ESP32-C6 | Matter over Thread | Port of H2-Thread to the ESP32-C6 with a 16 MB partition table (4 MB OTA slots, LittleFS storage and core dump). |
 | [C6-Relay-X1](C6-Relay-X1) | ESP32-C6 | Matter over Thread | Port of C6-Thread to the ESP32-C6-Relay_X1 single relay board (DOIT ESPC6-32 N4 module, 4 MB flash, relay on GPIO19, single-color status LED). |
+| [C6-WiFi-Bridge](C6-WiFi-Bridge) | ESP32-C6 | Wi-Fi (NAT) | Wi-Fi bridge for devices that cannot join a modern router: plain WPA2 2.4 GHz network routed to the home network with NAT and TCP port forwarding, set up from a web page. Made for the Rinnai ROU003 water heater module. |
 
 All projects are built with ESP-IDF v5.5.5. The Matter projects use
 `espressif/esp_matter` 1.6 and the Zigbee project uses

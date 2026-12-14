@@ -1,0 +1,34 @@
+#
+# Target: ESP32-C6 (Wi-Fi station + soft-AP; Thread and Bluetooth are not used)
+#
+CONFIG_IDF_TARGET="esp32c6"
+
+#
+# Flash: the generic ESP32-C6-DevKitC-1 comes with 4 MB or more; the default
+# single-app partition table fits in any of them
+#
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+#
+# NAT: forward IPv4 between the soft-AP (heater module) and the station
+# (home router), with port mapping so the LAN can reach the heater module
+#
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+CONFIG_LWIP_IPV4_NAPT_PORTMAP=y
+
+#
+# Wi-Fi: the station may join a WPA2/WPA3 network, the soft-AP serves an
+# old ESP8266 with a plain WPA2 network
+#
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=y
+
+# The bridge forwards traffic for a single device: keep the default buffers,
+# but allow a few more TCP connections for the forwarded ports and the web page
+CONFIG_LWIP_MAX_SOCKETS=16
+
+#
+# HTTP server: the setup page posts a form with SSIDs and passwords
+#
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
