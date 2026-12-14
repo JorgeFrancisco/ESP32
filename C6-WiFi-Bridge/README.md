@@ -30,12 +30,24 @@ heater module ──WPA2, 2.4 GHz──> ESP32-C6 ──Wi-Fi (WPA2/WPA3)──>
   forgotten on the configuration page. Devices with a random (locally
   administered) MAC, such as the phone used for pairing, never become the
   target.
+- **mDNS**: on the home network the bridge answers as `c6-wifi-bridge.local`.
+  When the target gets an address, the bridge asks the bridge network what
+  it announces (hostname, services, port, TXT) and announces the same on the
+  home network with its own address: the ROU003 appears as
+  `WIFI-RINNAI.local` (`_arduino._tcp`, port 8266) at the bridge address.
+  mDNS runs on the bridge network only during that query, so the copied name
+  never conflicts with the module itself.
 
 ## Hardware
 
-Any ESP32-C6 board. The status LED and the BOOT button match the
-ESP32-C6-DevKitC-1 (WS2812 on GPIO8, BOOT on GPIO9); change them in
-`main/app_config.h` for another board.
+Any ESP32-C6 board with 4 MB of flash or more. The status LED and the BOOT
+button match the ESP32-C6-DevKitC-1 (WS2812 on GPIO8, BOOT on GPIO9); change
+them in `main/app_config.h` for another board.
+
+`partitions.csv` keeps the `nvs` and `phy_init` partitions of the default
+single-app table (same offsets and sizes, so a saved configuration survives
+an update from the default table) and gives the app the rest of the 4 MB:
+Wi-Fi, NAT, the HTTP server and mDNS do not fit in the default 1 MB.
 
 ### Status LED
 
@@ -77,8 +89,9 @@ idf.py -p COM3 flash monitor
    the bridge address in the router app (host name `c6-wifi-bridge`) and,
    for local access, reserve it there so it does not change.
 
-The configuration page stays available at `http://<bridge address>:8080` on
-the home network and at `http://192.168.44.1:8080` on the bridge network. It
+The configuration page stays available at `http://<bridge address>:8080` or
+`http://c6-wifi-bridge.local:8080` on the home network, and at
+`http://192.168.44.1:8080` on the bridge network. It
 shows the home network signal, the bridge clients and the forwarding. Blank
 password fields keep the saved passwords.
 
@@ -94,14 +107,20 @@ configuration.
 - Home Assistant reaches the module through the forwarded port: the
   [ha-rinnai-heater](https://github.com/mukaschultze/ha-rinnai-heater)
   integration with the bridge address as host reads `/bus`, `/tela_` and
-  `/consumo`.
+  `/consumo`, including the flame (burner on with the hot water running).
+- `WIFI-RINNAI.local` resolves to the bridge address on the home network and
+  `http://WIFI-RINNAI.local/tela_` answers.
+- The Rinnai app only works with the phone on the bridge network: it
+  compares the phone's network name with the one the module was set up on
+  and refuses a different one, before any discovery. Use the bridge network
+  for pairing and module updates, and Home Assistant for daily use.
 
 ## Notes
 
-- Only TCP is forwarded, and only to one device. Broadcast and mDNS discovery
-  do not cross the NAT: a local app that searches the network for the device
-  will not find it, but one that takes an IP address will (use the bridge
-  address).
+- Only TCP is forwarded, and only to one device. Broadcast discovery does
+  not cross the NAT; mDNS does only through the copied announcements above.
+  An app that takes an IP address or a `.local` name works (use the bridge
+  address or the mirrored name).
 - When the home network changes channel, the bridge network follows it and
   its clients reconnect.
 - The configuration is stored in NVS (namespace `bridge`); the passwords are

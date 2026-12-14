@@ -4,10 +4,16 @@
 CONFIG_IDF_TARGET="esp32c6"
 
 #
-# Flash: the generic ESP32-C6-DevKitC-1 comes with 4 MB or more; the default
-# single-app partition table fits in any of them
+# Flash: the generic ESP32-C6-DevKitC-1 comes with 4 MB or more. partitions.csv
+# keeps the nvs and phy_init of the default single-app table and gives the
+# app the rest of the 4 MB (Wi-Fi, NAT, HTTP server and mDNS exceed 1 MB).
 #
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Some DevKitC-1 boards have a Boya flash chip: use its driver instead of the
+# generic one (otherwise a warning is logged at boot)
+CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 
 #
 # NAT: forward IPv4 between the soft-AP (heater module) and the station
@@ -32,3 +38,9 @@ CONFIG_LWIP_MAX_SOCKETS=16
 # HTTP server: the setup page posts a form with SSIDs and passwords
 #
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+
+#
+# mDNS: only the home network is predefined; the bridge network is enabled
+# for a few seconds while the heater module's announcements are queried
+#
+CONFIG_MDNS_PREDEF_NETIF_AP=n

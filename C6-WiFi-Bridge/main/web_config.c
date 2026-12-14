@@ -17,6 +17,7 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "mdns_mirror.h"
 #include "status_led.h"
 #include "wifi_bridge.h"
 
@@ -223,6 +224,13 @@ static esp_err_t root_get(httpd_req_t *req)
         } else {
             send_fmt(req, "TCP %s to " MACSTR " %s", ports, MAC2STR(st.target_mac),
                      st.target_online ? st.target_ip : "(offline)");
+        }
+        httpd_resp_sendstr_chunk(req, "</td></tr><tr><td>mDNS</td><td>");
+        {
+            char mdns[192];
+
+            mdns_mirror_describe(mdns, sizeof(mdns));
+            send_escaped(req, mdns);
         }
         httpd_resp_sendstr_chunk(req, "</td></tr></table>");
 

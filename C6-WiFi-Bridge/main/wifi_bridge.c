@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "lwip/ip.h"
 #include "lwip/lwip_napt.h"
+#include "mdns_mirror.h"
 #include "status_led.h"
 
 static const char *TAG = "wifi_bridge";
@@ -241,6 +242,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         offer_upstream_dns();
         apply_forwards();
         update_led();
+        mdns_mirror_sta_changed();
         break;
     }
 
@@ -255,6 +257,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         const ip_event_ap_staipassigned_t *ev = data;
         bool learned = false;
         bool is_target;
+        bool target_moved = false;
 
         ESP_LOGI(TAG, "Client " MACSTR " got " IPSTR, MAC2STR(ev->mac), IP2STR(&ev->ip));
 
@@ -273,6 +276,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 
         is_target = mac_equal(ev->mac, s_cfg.target_mac);
         if (is_target) {
+            target_moved = s_target_ip.addr != ev->ip.addr;
             s_target_ip = ev->ip;
             s_target_online = true;
         }
@@ -288,6 +292,9 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         if (is_target) {
             apply_forwards();
             update_led();
+            if (target_moved) {
+                mdns_mirror_target_changed();
+            }
         }
         break;
     }
@@ -390,6 +397,10 @@ void wifi_bridge_start(const bridge_config_t *cfg, bool setup)
     /* Forwarding latency matters more than power: keep the radio awake */
     esp_wifi_set_ps(WIFI_PS_NONE);
 
+    if (!setup) {
+        mdns_mirror_start(s_sta_netif, s_ap_netif);
+    }
+
     ESP_LOGI(TAG, "%s network \"%s\" started (%s)",
              setup ? "Setup" : "Bridge", (const char *)ap.ap.ssid, BRIDGE_AP_IP);
     update_led();
@@ -461,7 +472,16 @@ void wifi_bridge_forget_target(void)
     ESP_LOGW(TAG, "Forwarding target forgotten, disconnecting the bridge clients");
     apply_forwards();
     update_led();
+    mdns_mirror_target_changed();
 
     /* AID 0 disconnects every client; the first to get an address again is learned */
     esp_wifi_deauth_sta(0);
+}
+
+void wifi_bridge_get_addresses(esp_ip4_addr_t *sta_ip, esp_ip4_addr_t *target_ip)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    sta_ip->addr = s_sta_connected ? s_sta_ip.addr : 0;
+    target_ip->addr = s_cfg.has_target ? s_target_ip.addr : 0;
+    xSemaphoreGive(s_lock);
 }

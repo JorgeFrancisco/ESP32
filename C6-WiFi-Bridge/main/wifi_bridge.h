@@ -11,6 +11,7 @@
 
 #include "app_config.h"
 #include "bridge_config.h"
+#include "esp_netif_ip_addr.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +50,10 @@ void wifi_bridge_get_status(wifi_bridge_status_t *status);
 /* Forgets the target and disconnects the soft-AP clients, so the next device
  * that reconnects becomes the target */
 void wifi_bridge_forget_target(void);
+
+/* Bridge address on the home network and target address on the bridge
+ * network, 0 when unknown */
+void wifi_bridge_get_addresses(esp_ip4_addr_t *sta_ip, esp_ip4_addr_t *target_ip);
 
 #ifdef __cplusplus
 }
