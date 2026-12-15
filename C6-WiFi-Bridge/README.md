@@ -30,13 +30,35 @@ heater module ──WPA2, 2.4 GHz──> ESP32-C6 ──Wi-Fi (WPA2/WPA3)──>
   forgotten on the configuration page. Devices with a random (locally
   administered) MAC, such as the phone used for pairing, never become the
   target.
-- **mDNS**: on the home network the bridge answers as `c6-wifi-bridge.local`.
-  When the target gets an address, the bridge asks the bridge network what
-  it announces (hostname, services, port, TXT) and announces the same on the
-  home network with its own address: the ROU003 appears as
-  `WIFI-RINNAI.local` (`_arduino._tcp`, port 8266) at the bridge address.
-  mDNS runs on the bridge network only during that query, so the copied name
-  never conflicts with the module itself.
+
+## Security
+
+The bridge network uses WPA2-PSK without required PMF, which is what an old
+ESP8266 supports, so a captured handshake can be attacked offline. Use a long
+random password. The bridge limits what a device that gets in can reach:
+
+- **Isolation**: a filter in the lwIP input path drops every packet from the
+  bridge network to private, link-local, CGNAT and reserved addresses, the
+  home network included. Only three kinds of traffic pass: packets to the
+  internet (through the NAT), DNS queries to the home router DNS server, and
+  the target's TCP replies on the forwarded ports. Those replies must carry
+  ACK, so the target can answer the home network but never open a
+  connection to it.
+- **Configuration page**: in bridge mode it only accepts connections from the
+  home network. Connections from the bridge network are closed before any
+  request is read.
+- **Allowed devices**: once a target is known, only its MAC may join the
+  bridge network. Other devices are disconnected, and their frames are
+  dropped in the meantime. For a phone (pairing, module updates with the
+  Rinnai app), open a pairing window on the configuration page. Other
+  devices may then join for 5 minutes and are disconnected when it closes.
+  A window also opens by itself when a new target is learned, so the phone
+  that is pairing it keeps working.
+
+The page shows the access state and how many packets the filter dropped.
+A MAC address can be spoofed: the allowlist adds work for an attacker but
+does not replace the password. The isolation is what keeps the home network
+out of reach.
 
 ## Hardware
 
@@ -47,7 +69,7 @@ them in `main/app_config.h` for another board.
 `partitions.csv` keeps the `nvs` and `phy_init` partitions of the default
 single-app table (same offsets and sizes, so a saved configuration survives
 an update from the default table) and gives the app the rest of the 4 MB:
-Wi-Fi, NAT, the HTTP server and mDNS do not fit in the default 1 MB.
+Wi-Fi, NAT and the HTTP server do not fit in the default 1 MB.
 
 ### Status LED
 
@@ -89,14 +111,15 @@ idf.py -p COM3 flash monitor
    the bridge address in the router app (host name `c6-wifi-bridge`) and,
    for local access, reserve it there so it does not change.
 
-The configuration page stays available at `http://<bridge address>:8080` or
-`http://c6-wifi-bridge.local:8080` on the home network, and at
-`http://192.168.44.1:8080` on the bridge network. It
-shows the home network signal, the bridge clients and the forwarding. Blank
+The configuration page stays available at `http://<bridge address>:8080` on
+the home network only. It shows the home network signal, the bridge
+clients and their signal, the forwarding, the access state and the filter counters. Blank
 password fields keep the saved passwords.
 
 The page has no login: anyone on the home network can change the bridge
-configuration.
+configuration. If the bridge can no longer join the home network (new
+password, for example), the page is out of reach: hold BOOT for 10 s and set
+it up again.
 
 ## Tested
 
@@ -108,8 +131,6 @@ configuration.
   [ha-rinnai-heater](https://github.com/mukaschultze/ha-rinnai-heater)
   integration with the bridge address as host reads `/bus`, `/tela_` and
   `/consumo`, including the flame (burner on with the hot water running).
-- `WIFI-RINNAI.local` resolves to the bridge address on the home network and
-  `http://WIFI-RINNAI.local/tela_` answers.
 - The Rinnai app only works with the phone on the bridge network: it
   compares the phone's network name with the one the module was set up on
   and refuses a different one, before any discovery. Use the bridge network
@@ -117,10 +138,8 @@ configuration.
 
 ## Notes
 
-- Only TCP is forwarded, and only to one device. Broadcast discovery does
-  not cross the NAT; mDNS does only through the copied announcements above.
-  An app that takes an IP address or a `.local` name works (use the bridge
-  address or the mirrored name).
+- Only TCP is forwarded, and only to one device. Broadcast and mDNS
+  discovery do not cross the NAT: give apps the bridge address.
 - When the home network changes channel, the bridge network follows it and
   its clients reconnect.
 - The configuration is stored in NVS (namespace `bridge`); the passwords are

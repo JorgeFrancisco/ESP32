@@ -40,6 +40,10 @@
 #define BRIDGE_MAX_FORWARDS                     4
 #define BRIDGE_DEFAULT_FORWARDS                 "80"
 
+/* Minutes other devices (a phone, to pair the heater module with its app)
+ * may join the bridge network once a target is known */
+#define BRIDGE_PAIRING_MINUTES                  5
+
 /* Station reconnect backoff */
 #define BRIDGE_RECONNECT_MIN_MS                 1000
 #define BRIDGE_RECONNECT_MAX_MS                 30000

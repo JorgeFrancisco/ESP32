@@ -15,9 +15,10 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
-#include "mdns_mirror.h"
+#include "lwip/sockets.h"
 #include "status_led.h"
 #include "wifi_bridge.h"
 
@@ -26,6 +27,9 @@ static const char *TAG = "web_config";
 #define FORM_MAX_LEN 1024
 
 static bridge_config_t s_cfg;
+static bool s_setup;
+static uint32_t s_ap_net;       /* bridge network, network byte order */
+static uint32_t s_ap_mask;
 
 /* ---- Output helpers ---------------------------------------------------- */
 
@@ -209,9 +213,10 @@ static esp_err_t root_get(httpd_req_t *req)
         send_fmt(req, " (%u client%s)</td></tr>", st.client_count, st.client_count == 1 ? "" : "s");
 
         for (uint8_t i = 0; i < st.client_count; i++) {
-            send_fmt(req, "<tr><td></td><td>" MACSTR " %s%s</td></tr>",
+            send_fmt(req, "<tr><td></td><td>" MACSTR " %s, %d dBm%s</td></tr>",
                      MAC2STR(st.clients[i].mac),
                      st.clients[i].ip[0] != '\0' ? st.clients[i].ip : "(no address)",
+                     st.clients[i].rssi,
                      st.has_target && memcmp(st.clients[i].mac, st.target_mac, 6) == 0 ?
                      " (target)" : "");
         }
@@ -225,14 +230,28 @@ static esp_err_t root_get(httpd_req_t *req)
             send_fmt(req, "TCP %s to " MACSTR " %s", ports, MAC2STR(st.target_mac),
                      st.target_online ? st.target_ip : "(offline)");
         }
-        httpd_resp_sendstr_chunk(req, "</td></tr><tr><td>mDNS</td><td>");
-        {
-            char mdns[192];
-
-            mdns_mirror_describe(mdns, sizeof(mdns));
-            send_escaped(req, mdns);
+        httpd_resp_sendstr_chunk(req, "</td></tr><tr><td>Access</td><td>");
+        if (!st.has_target) {
+            httpd_resp_sendstr_chunk(req, "any device (no target yet)");
+        } else if (st.pairing_left_s > 0) {
+            send_fmt(req, "any device for %lu more min, then only the target",
+                     (unsigned long)(st.pairing_left_s + 59) / 60);
+        } else {
+            httpd_resp_sendstr_chunk(req, "only the target");
         }
+        send_fmt(req, "; internet and DNS only</td></tr><tr><td>Blocked</td><td>"
+                 "%lu packets to the home network, %lu from other devices",
+                 (unsigned long)st.blocked_to_home, (unsigned long)st.blocked_from_other);
         httpd_resp_sendstr_chunk(req, "</td></tr></table>");
+
+        if (st.has_target && st.pairing_left_s == 0) {
+            send_fmt(req,
+                "<form method=\"post\" action=\"/pair\">"
+                "<button>Allow other devices for %d minutes</button>"
+                "<div class=\"hint\">For the phone, to pair the device or update it with "
+                "its app. They are disconnected when the time is up.</div></form>",
+                BRIDGE_PAIRING_MINUTES);
+        }
 
         if (st.has_target) {
             httpd_resp_sendstr_chunk(req,
@@ -371,6 +390,59 @@ static esp_err_t save_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t pair_post(httpd_req_t *req)
+{
+    wifi_bridge_open_pairing();
+
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
+/*
+ * In bridge mode the page is only for the home network: a device on the
+ * bridge network (a cracked bridge password) must not change the
+ * configuration. Its connections are closed before any request is read.
+ */
+static esp_err_t on_open(httpd_handle_t hd, int sockfd)
+{
+    struct sockaddr_storage addr;
+    socklen_t len = sizeof(addr);
+    uint32_t ip;
+
+    (void)hd;
+
+    if (s_setup) {
+        return ESP_OK;
+    }
+
+    if (getpeername(sockfd, (struct sockaddr *)&addr, &len) != 0) {
+        return ESP_FAIL;
+    }
+
+    if (addr.ss_family == AF_INET) {
+        ip = ((const struct sockaddr_in *)&addr)->sin_addr.s_addr;
+    } else if (addr.ss_family == AF_INET6) {
+        static const uint8_t v4_mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+        const uint8_t *a = (const uint8_t *)&((const struct sockaddr_in6 *)&addr)->sin6_addr;
+
+        if (memcmp(a, v4_mapped, sizeof(v4_mapped)) != 0) {
+            return ESP_FAIL;    /* the home network reaches the bridge over IPv4 */
+        }
+        memcpy(&ip, a + 12, sizeof(ip));
+    } else {
+        return ESP_FAIL;
+    }
+
+    if ((ip & s_ap_mask) == s_ap_net) {
+        ESP_LOGW(TAG, "Refused the configuration page to the bridge network");
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t forget_post(httpd_req_t *req)
 {
     wifi_bridge_forget_target();
@@ -381,8 +453,10 @@ static esp_err_t forget_post(httpd_req_t *req)
     return ESP_OK;
 }
 
-void web_config_start(const bridge_config_t *cfg)
+void web_config_start(const bridge_config_t *cfg, bool setup)
 {
+    esp_ip4_addr_t ap_ip;
+    esp_ip4_addr_t ap_mask;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     httpd_handle_t server = NULL;
 
@@ -390,12 +464,19 @@ void web_config_start(const bridge_config_t *cfg)
         { .uri = "/",       .method = HTTP_GET,  .handler = root_get },
         { .uri = "/save",   .method = HTTP_POST, .handler = save_post },
         { .uri = "/forget", .method = HTTP_POST, .handler = forget_post },
+        { .uri = "/pair",   .method = HTTP_POST, .handler = pair_post },
     };
 
     s_cfg = *cfg;
+    s_setup = setup;
+    esp_netif_str_to_ip4(BRIDGE_AP_IP, &ap_ip);
+    esp_netif_str_to_ip4(BRIDGE_AP_NETMASK, &ap_mask);
+    s_ap_mask = ap_mask.addr;
+    s_ap_net = ap_ip.addr & ap_mask.addr;
     config.server_port = BRIDGE_WEB_PORT;
     config.ctrl_port = BRIDGE_WEB_PORT + 1;
     config.lru_purge_enable = true;
+    config.open_fn = on_open;
 
     esp_err_t err = httpd_start(&server, &config);
 

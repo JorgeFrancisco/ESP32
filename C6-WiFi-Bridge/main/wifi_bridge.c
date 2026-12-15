@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bridge_filter.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -19,7 +20,6 @@
 #include "freertos/semphr.h"
 #include "lwip/ip.h"
 #include "lwip/lwip_napt.h"
-#include "mdns_mirror.h"
 #include "status_led.h"
 
 static const char *TAG = "wifi_bridge";
@@ -31,6 +31,7 @@ static bool s_setup;
 static esp_netif_t *s_sta_netif;
 static esp_netif_t *s_ap_netif;
 static esp_timer_handle_t s_reconnect_timer;
+static esp_timer_handle_t s_pairing_timer;
 static uint32_t s_reconnect_ms = BRIDGE_RECONNECT_MIN_MS;
 static SemaphoreHandle_t s_lock;
 
@@ -40,6 +41,8 @@ static esp_ip4_addr_t s_sta_ip;
 static bool s_napt_enabled;
 static esp_ip4_addr_t s_target_ip;
 static bool s_target_online;
+static esp_ip4_addr_t s_dns_ip;
+static int64_t s_pairing_until_us;  /* 0 = only the target may join */
 
 static bool mac_equal(const uint8_t *a, const uint8_t *b)
 {
@@ -82,11 +85,38 @@ static esp_err_t apply_forwards_tcpip(void *ctx)
     return ESP_OK;
 }
 
+/* Hands the current target, DNS server, ports and pairing state to the
+ * bridge network filter */
+static void sync_filter(void)
+{
+    bridge_filter_state_t st = { 0 };
+
+    if (s_setup) {
+        return;                 /* the filter stays inactive */
+    }
+
+    /* Hold the lock until the lwIP thread has the copy, so two updates from
+     * different tasks cannot land in the wrong order */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    st.active = true;
+    st.dns_ip = s_dns_ip.addr;
+    st.has_target = s_cfg.has_target;
+    memcpy(st.target_mac, s_cfg.target_mac, sizeof(st.target_mac));
+    st.target_ip = s_cfg.has_target ? s_target_ip.addr : 0;
+    st.pairing = s_pairing_until_us != 0;
+    memcpy(st.ports, s_cfg.ports, sizeof(st.ports));
+    st.port_count = s_cfg.port_count;
+    bridge_filter_update(&st);
+    xSemaphoreGive(s_lock);
+}
+
 /* Points the forwarded ports at the current station and target addresses */
 static void apply_forwards(void)
 {
     forward_job_t job = { 0 };
     bool napt;
+
+    sync_filter();
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     napt = s_napt_enabled;
@@ -124,11 +154,77 @@ static void offer_upstream_dns(void)
         return;
     }
 
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_dns_ip = dns.ip.u_addr.ip4;
+    xSemaphoreGive(s_lock);
+
     esp_netif_dhcps_stop(s_ap_netif);
     esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
                            &offer, sizeof(offer));
     esp_netif_set_dns_info(s_ap_netif, ESP_NETIF_DNS_MAIN, &dns);
     esp_netif_dhcps_start(s_ap_netif);
+}
+
+/* Disconnects every bridge client except the target */
+static void disconnect_others(const uint8_t *target_mac)
+{
+    wifi_sta_list_t list = { 0 };
+
+    if (esp_wifi_ap_get_sta_list(&list) != ESP_OK) {
+        return;
+    }
+
+    for (int i = 0; i < list.num; i++) {
+        uint16_t aid = 0;
+
+        if (mac_equal(list.sta[i].mac, target_mac) ||
+            esp_wifi_ap_get_sta_aid(list.sta[i].mac, &aid) != ESP_OK) {
+            continue;
+        }
+
+        ESP_LOGW(TAG, "Pairing window closed, disconnecting " MACSTR, MAC2STR(list.sta[i].mac));
+        esp_wifi_deauth_sta(aid);
+    }
+}
+
+static void pairing_closed_cb(void *arg)
+{
+    uint8_t target[6];
+    bool has_target;
+
+    (void)arg;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pairing_until_us = 0;
+    has_target = s_cfg.has_target;
+    memcpy(target, s_cfg.target_mac, sizeof(target));
+    xSemaphoreGive(s_lock);
+
+    ESP_LOGW(TAG, "Pairing window closed: only the target may use the bridge network");
+    sync_filter();
+
+    if (has_target) {
+        disconnect_others(target);
+    }
+}
+
+void wifi_bridge_open_pairing(void)
+{
+    const int64_t duration_us = (int64_t)BRIDGE_PAIRING_MINUTES * 60 * 1000 * 1000;
+
+    if (s_setup) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pairing_until_us = esp_timer_get_time() + duration_us;
+    xSemaphoreGive(s_lock);
+
+    esp_timer_stop(s_pairing_timer);
+    esp_timer_start_once(s_pairing_timer, duration_us);
+    sync_filter();
+
+    ESP_LOGW(TAG, "Bridge network open to other devices for %d minutes", BRIDGE_PAIRING_MINUTES);
 }
 
 static void reconnect_cb(void *arg)
@@ -189,13 +285,26 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     case WIFI_EVENT_AP_STACONNECTED: {
         const wifi_event_ap_staconnected_t *ev = data;
 
-        ESP_LOGI(TAG, "Client " MACSTR " joined the bridge network", MAC2STR(ev->mac));
+        bool allowed;
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        allowed = s_setup || !s_cfg.has_target || s_pairing_until_us != 0 ||
+                  mac_equal(ev->mac, s_cfg.target_mac);
         if (s_cfg.has_target && mac_equal(ev->mac, s_cfg.target_mac)) {
             s_target_online = true;
         }
         xSemaphoreGive(s_lock);
+
+        if (!allowed) {
+            /* The packet filter already ignores it; this also drops the
+             * association */
+            ESP_LOGW(TAG, "Client " MACSTR " refused: not the target and no pairing window",
+                     MAC2STR(ev->mac));
+            esp_wifi_deauth_sta(ev->aid);
+            break;
+        }
+
+        ESP_LOGI(TAG, "Client " MACSTR " joined the bridge network", MAC2STR(ev->mac));
 
         update_led();
         break;
@@ -242,7 +351,6 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         offer_upstream_dns();
         apply_forwards();
         update_led();
-        mdns_mirror_sta_changed();
         break;
     }
 
@@ -257,7 +365,6 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         const ip_event_ap_staipassigned_t *ev = data;
         bool learned = false;
         bool is_target;
-        bool target_moved = false;
 
         ESP_LOGI(TAG, "Client " MACSTR " got " IPSTR, MAC2STR(ev->mac), IP2STR(&ev->ip));
 
@@ -276,7 +383,6 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 
         is_target = mac_equal(ev->mac, s_cfg.target_mac);
         if (is_target) {
-            target_moved = s_target_ip.addr != ev->ip.addr;
             s_target_ip = ev->ip;
             s_target_online = true;
         }
@@ -287,14 +393,13 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
             if (bridge_config_save_target(ev->mac) != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to save the forwarding target");
             }
+            /* A phone may still be finishing the pairing on the bridge network */
+            wifi_bridge_open_pairing();
         }
 
         if (is_target) {
             apply_forwards();
             update_led();
-            if (target_moved) {
-                mdns_mirror_target_changed();
-            }
         }
         break;
     }
@@ -327,6 +432,10 @@ void wifi_bridge_start(const bridge_config_t *cfg, bool setup)
         .callback = reconnect_cb,
         .name     = "sta_reconnect",
     };
+    const esp_timer_create_args_t pairing_args = {
+        .callback = pairing_closed_cb,
+        .name     = "pairing",
+    };
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     wifi_config_t ap = { 0 };
 
@@ -344,6 +453,8 @@ void wifi_bridge_start(const bridge_config_t *cfg, bool setup)
         s_sta_netif = esp_netif_create_default_wifi_sta();
         esp_netif_set_hostname(s_sta_netif, "c6-wifi-bridge");
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_reconnect_timer));
+        ESP_ERROR_CHECK(esp_timer_create(&pairing_args, &s_pairing_timer));
+        bridge_filter_start(s_ap_netif);
     }
 
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
@@ -397,10 +508,6 @@ void wifi_bridge_start(const bridge_config_t *cfg, bool setup)
     /* Forwarding latency matters more than power: keep the radio awake */
     esp_wifi_set_ps(WIFI_PS_NONE);
 
-    if (!setup) {
-        mdns_mirror_start(s_sta_netif, s_ap_netif);
-    }
-
     ESP_LOGI(TAG, "%s network \"%s\" started (%s)",
              setup ? "Setup" : "Bridge", (const char *)ap.ap.ssid, BRIDGE_AP_IP);
     update_led();
@@ -416,6 +523,7 @@ void wifi_bridge_get_status(wifi_bridge_status_t *status)
 
     memset(status, 0, sizeof(*status));
     status->setup = s_setup;
+    bridge_filter_get_counters(&status->blocked_to_home, &status->blocked_from_other);
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     status->sta_connected = s_sta_connected;
@@ -425,6 +533,11 @@ void wifi_bridge_get_status(wifi_bridge_status_t *status)
     status->has_target = s_cfg.has_target;
     memcpy(status->target_mac, s_cfg.target_mac, sizeof(status->target_mac));
     status->target_online = s_target_online;
+    if (s_pairing_until_us != 0) {
+        int64_t left = (s_pairing_until_us - esp_timer_get_time()) / 1000000;
+
+        status->pairing_left_s = left > 0 ? (uint32_t)left : 1;
+    }
     if (s_cfg.has_target && s_target_ip.addr != 0) {
         snprintf(status->target_ip, sizeof(status->target_ip), IPSTR, IP2STR(&s_target_ip));
     }
@@ -451,6 +564,7 @@ void wifi_bridge_get_status(wifi_bridge_status_t *status)
 
     for (uint8_t i = 0; i < status->client_count; i++) {
         memcpy(status->clients[i].mac, pairs[i].mac, sizeof(status->clients[i].mac));
+        status->clients[i].rssi = list.sta[i].rssi;
         if (pairs[i].ip.addr != 0) {
             snprintf(status->clients[i].ip, sizeof(status->clients[i].ip), IPSTR, IP2STR(&pairs[i].ip));
         }
@@ -472,7 +586,6 @@ void wifi_bridge_forget_target(void)
     ESP_LOGW(TAG, "Forwarding target forgotten, disconnecting the bridge clients");
     apply_forwards();
     update_led();
-    mdns_mirror_target_changed();
 
     /* AID 0 disconnects every client; the first to get an address again is learned */
     esp_wifi_deauth_sta(0);

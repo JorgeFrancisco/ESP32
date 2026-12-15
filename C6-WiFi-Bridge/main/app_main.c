@@ -54,5 +54,5 @@ void app_main(void)
     }
 
     wifi_bridge_start(&cfg, setup);
-    web_config_start(&cfg);
+    web_config_start(&cfg, setup);
 }

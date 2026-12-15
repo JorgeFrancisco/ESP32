@@ -3,7 +3,3 @@
 dependencies:
   idf:
     version: ">=5.5"
-
-  # mDNS: mirrors the heater module's announcements on the home network
-  espressif/mdns:
-    version: "^1.8.0"

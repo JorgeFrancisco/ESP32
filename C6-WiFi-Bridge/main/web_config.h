@@ -13,11 +13,12 @@ extern "C" {
 #endif
 
 /*
- * Configuration page on port BRIDGE_WEB_PORT, reachable from the soft-AP
- * (http://192.168.44.1:8080) and from the home network (station address).
- * Saving the form stores the configuration and restarts the bridge.
+ * Configuration page on port BRIDGE_WEB_PORT. In setup mode it is reached on
+ * the setup network (http://192.168.44.1:8080); in bridge mode only from the
+ * home network (station address): connections from the bridge network are
+ * closed. Saving the form stores the configuration and restarts the bridge.
  */
-void web_config_start(const bridge_config_t *cfg);
+void web_config_start(const bridge_config_t *cfg, bool setup);
 
 #ifdef __cplusplus
 }
